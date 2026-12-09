@@ -247,7 +247,9 @@ def tonemap_filter(v0: Dict[str, Any]) -> str:
     """HDR (PQ / HLG) → SDR BT.709 8 bits, pour un H.264 aux couleurs correctes."""
     tin = v0.get("color_transfer") if v0.get("color_transfer") in HDR_TRANSFERS else "smpte2084"
     return (f"zscale=tin={tin}:min=bt2020nc:pin=bt2020:rin=tv:t=linear:npl=100,format=gbrpf32le,"
-            "zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+            "zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,"
+            # images marquées BT.709 : les FFmpeg récents reprennent ces valeurs pour l'encodeur
+            "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv")
 
 
 # Décodage matériel : codecs que la carte sait décoder (NVDEC / D3D11VA)
