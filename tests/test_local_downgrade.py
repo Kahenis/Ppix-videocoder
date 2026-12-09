@@ -8,7 +8,7 @@ import os
 import pytest
 
 from app.config import DEFAULT_SETTINGS
-from app.encoder import (EncodeJob, Encoder, local_resolution_choices, local_video_cap, scaled_size,
+from app.encoder import (EncodeJob, Encoder, is_hdr_stream, local_resolution_choices, local_video_cap, scaled_size,
                          video_bitrate_cap)
 from app.jobs import finalize_job_settings, make_local_job
 from tests.conftest import HAS_FFMPEG, make_video, probe
@@ -114,7 +114,10 @@ def _encode(src, dest, codec, max_height=0):
 
 
 def _hevc_source(path, size, hdr, kbps=0):
-    extra = ["-preset", "ultrafast", "-x265-params", "log-level=error" + (f":bitrate={kbps}" if kbps else "")]
+    x265 = "log-level=error" + (f":bitrate={kbps}" if kbps else "")
+    if hdr:   # VUI écrite dans le flux H.265 lui-même (indépendant de la version de FFmpeg)
+        x265 += ":colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc"
+    extra = ["-preset", "ultrafast", "-x265-params", x265]
     if kbps:   # image bruitée : le débit demandé est réellement atteint
         extra += ["-vf", "noise=alls=30:allf=t"]
     if hdr:
@@ -128,6 +131,7 @@ def test_real_hevc_hdr_10bit_to_h264_720p(tmp_path):
     src = _hevc_source(tmp_path / "Film HDR.mkv", "1600x900", hdr=True)
     v_src = [s for s in probe(src)["streams"] if s["codec_type"] == "video"][0]
     assert v_src["codec_name"] == "hevc" and v_src["pix_fmt"] == "yuv420p10le"
+    assert is_hdr_stream(v_src), v_src                                # source bien vue comme HDR
     out = tmp_path / "out"
     out.mkdir()
     dest = out / "Film HDR.mkv"
@@ -137,7 +141,8 @@ def test_real_hevc_hdr_10bit_to_h264_720p(tmp_path):
     assert v["codec_name"] == "h264"
     assert (v["width"], v["height"]) == (1280, 720)
     assert v["pix_fmt"] == "yuv420p"
-    assert v.get("color_transfer") == "bt709"
+    assert any("HDR → SDR" in p for p in job.plan), job.plan
+    assert v.get("color_transfer") == "bt709", v
 
 
 @pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg/ffprobe absent")
