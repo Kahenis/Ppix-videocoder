@@ -94,6 +94,21 @@ def make_local_job(src: str, codec: str, audio_target: str, audio_layout: str, d
     return job
 
 
+def make_iso_job(iso_path: str, disc, codec: str, audio_target: str, audio_layout: str, dest: str,
+                 delete_original: bool = False, info: Optional[dict] = None,
+                 max_height: int = 0) -> EncodeJob:
+    """Job « Conv ISO » : film principal du disque (disc = iso.DiscTitle), réglages de l'assistant."""
+    job = make_local_job(iso_path, codec, audio_target, audio_layout, dest,
+                         delete_original=delete_original, info=info, max_height=max_height)
+    job.iso_path = iso_path
+    job.iso_kind = disc.kind
+    job.iso_clips = list(disc.clips)
+    job.iso_palette = list(disc.palette)
+    # Blu-ray : durée exacte de la liste de lecture ; DVD : celle mesurée par ffprobe
+    job.expected_duration = disc.duration if disc.kind == "bluray" else 0.0
+    return job
+
+
 def finalize_job_settings(job: EncodeJob, settings: dict, detected_hw: Optional[str]) -> None:
     """Applique les paramètres au moment du lancement (les réglages modifiés
     après l'ajout à la file sont pris en compte)."""
