@@ -6,7 +6,7 @@
 Application **Windows** autonome pour optimiser les codecs vidéo de vos bibliothèques **Plex**.
 Les vieux codecs (AVI, MPEG-2, WMV…) obligent souvent Plex à transcoder en direct, ce qui charge le NAS et coupe le Direct Play. Ppix-Videocoder scanne vos bibliothèques, détecte les fichiers non optimaux, et les réencode en H.265 ou H.264 avec FFmpeg inclus — file d’attente, progression, remplacement optionnel de l’original, le tout en profitant de l’accélération matérielle de votre PC (CG Nvidia, CG AMD, CPU)
 
-> **Version publiable : 1.8.6**  
+> **Version publiable : 1.8.7**  
 > Téléchargement : [Releases](https://github.com/Kahenis/Ppix-videocoder/releases/latest)
 
 ---
@@ -57,7 +57,7 @@ Les réglages (token, chemins réseau, historique) sont conservés entre les ver
 | Suivi | Pendant l'encodage : qui travaille (carte graphique et moteur NVENC/Quick Sync/AMF, ou processeur), % CPU total et de l'encodage, % GPU et de l'encodeur vidéo |
 | Taille | Débit vidéo plafonné d'après la source (H.264 → H.265 : 60 % au plus) : le résultat ne peut pas être plus lourd ; s'il l'est quand même, il est écarté et l'original gardé |
 | Sélection | Comme dans l'Explorateur : Maj + clic (plage, sur toutes les pages), Ctrl + clic (un élément), Ctrl + A, Échap ; clic sur un titre de série = toute la série ; dans la file : sélection de lignes, puis Monter / Descendre / Retirer (Suppr) / Remplacer / Garder / Jeter en une fois |
-| Fichier local | Bouton « Parcourir local… » : conversion d'un fichier du disque ou du réseau hors Plex (H.265/H.264, audio conservé/AAC/AC3/E-AC3/MP3 en 5.1 ou stéréo, destination au choix — par défaut le fichier d'origine, remplacé après vérification) |
+| Fichier local | Bouton « Parcourir local… » : conversion d'un fichier du disque ou du réseau hors Plex (H.265/H.264, y compris H.265 → H.264 avec réduction de résolution 1080p / 720p, 10 bits → 8 bits et HDR → SDR automatiques, audio conservé/AAC/AC3/E-AC3/MP3 en 5.1 ou stéréo, destination au choix — par défaut le fichier d'origine, remplacé après vérification) |
 | Confort | Priorité basse, PC maintenu éveillé, arrêt du PC en fin de file (option) |
 
 ---
@@ -117,7 +117,7 @@ python -m pytest -q tests                 # le test d'interface demande un affic
 
 Déclencher un build / une release :
 
-- **Tag** `v1.8.6` poussé sur `main` → build + release automatiques  
+- **Tag** `v1.8.7` poussé sur `main` → build + release automatiques  
 - Ou **Actions → Build Windows EXE → Run workflow** (case « Publish release »)
 
 ---

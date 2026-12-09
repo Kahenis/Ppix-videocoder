@@ -21,7 +21,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import (
     SUPPORTED_CODECS, MP4_COPY_AUDIO_CODECS, HARDWARE_SHORT,
@@ -46,6 +46,9 @@ WORK_DIR = ".ppix-travail"      # dossier de travail ignoré par Plex (.plexigno
 TEXT_SUBS = {"subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"}
 BITMAP_SUBS_MKV = {"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle"}
 HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
+# Conversion locale vers H.264 : réductions de résolution proposées (cadre maximal L x H)
+LOCAL_RESOLUTIONS = {1080: (1920, 1080), 720: (1280, 720)}
+LOCAL_HEVC_TO_H264_RATIO = 1.5   # H.265 → H.264 : ~1,5× le débit pour une qualité comparable
 INTERLACED_ORDERS = {"tt", "bb", "tb", "bt"}
 
 _WIN = sys.platform == "win32"
@@ -77,6 +80,7 @@ class EncodeJob:
     cap_kbps: int = 0                   # plafond vidéo imposé (0 = calculé depuis la source)
     hw_decode: bool = True              # décoder aussi sur la carte graphique si possible
     optimize_hevc: bool = False         # source déjà en H.265 : optimisation confirmée (plafond 60 %)
+    max_height: int = 0                 # conversion locale H.264 : 1080 / 720 (0 = résolution conservée)
     hwdec_used: str = ""                # décodeur matériel réellement utilisé (cuda, d3d11va…)
     low_priority: bool = True
     container: str = "mp4"
@@ -183,6 +187,67 @@ def video_bitrate_cap(info: Dict[str, Any], v0: Dict[str, Any], target: str,
     if optimize_hevc and vc in ("hevc", "h265") and target == "hevc":
         ratio = BITRATE_CAP_RATIO["h264"]["hevc"]   # « optimiser le H.265 » : même compression que H.264 → H.265
     return max(CAP_MIN_KBPS, int(src * ratio))
+
+
+def _sar(v0: Dict[str, Any]) -> float:
+    """Rapport d'aspect des pixels (DVD anamorphique : pixels non carrés)."""
+    val = str(v0.get("sample_aspect_ratio") or "")
+    try:
+        num, den = val.split(":", 1)
+        r = float(num) / float(den)
+        return r if 0.2 <= r <= 5 else 1.0
+    except (ValueError, ZeroDivisionError):
+        return 1.0
+
+
+def scaled_size(v0: Dict[str, Any], max_height: int) -> Optional[Tuple[int, int]]:
+    """Dimensions de sortie (pixels carrés, paires) pour tenir dans 1920x1080 ou 1280x720.
+
+    Les proportions sont conservées (Cinémascope 3840x1600 → 1920x800).
+    None = pas de réduction (choix « Conserver » ou source déjà plus petite).
+    """
+    box = LOCAL_RESOLUTIONS.get(int(max_height or 0))
+    w, h = int(v0.get("width") or 0), int(v0.get("height") or 0)
+    if not box or not w or not h:
+        return None
+    dw = w * _sar(v0)
+    if dw <= box[0] and h <= box[1]:
+        return None
+    f = min(box[0] / dw, box[1] / h)
+    return max(2, int(round(dw * f / 2)) * 2), max(2, int(round(h * f / 2)) * 2)
+
+
+def local_resolution_choices(v0: Dict[str, Any]) -> List[int]:
+    """Réductions proposées pour cette source (uniquement plus petites qu'elle)."""
+    return [hgt for hgt in sorted(LOCAL_RESOLUTIONS, reverse=True) if scaled_size(v0, hgt)]
+
+
+def local_video_cap(info: Dict[str, Any], v0: Dict[str, Any], target: str, max_height: int = 0,
+                    optimize_hevc: bool = False) -> int:
+    """Plafond de débit d'une conversion locale (codec et résolution choisis dans l'assistant).
+
+    H.265 → H.264 : jusqu'à 1,5× le débit de la source (le H.264 compresse moins bien).
+    Résolution réduite : plafond diminué avec le nombre de pixels.
+    """
+    vc = (v0.get("codec_name") or "").lower()
+    if target == "h264" and vc in ("hevc", "h265"):
+        src = source_video_kbps(info, v0)
+        cap = max(CAP_MIN_KBPS, int(src * LOCAL_HEVC_TO_H264_RATIO)) if src else 0
+    else:
+        cap = video_bitrate_cap(info, v0, target, optimize_hevc=optimize_hevc)
+    size = scaled_size(v0, max_height) if target == "h264" else None
+    if cap and size:
+        w, h = int(v0.get("width") or 0), int(v0.get("height") or 0)
+        factor = min(1.0, size[0] * size[1] / float(w * h)) ** 0.75
+        cap = max(CAP_MIN_KBPS, int(cap * factor))
+    return cap
+
+
+def tonemap_filter(v0: Dict[str, Any]) -> str:
+    """HDR (PQ / HLG) → SDR BT.709 8 bits, pour un H.264 aux couleurs correctes."""
+    tin = v0.get("color_transfer") if v0.get("color_transfer") in HDR_TRANSFERS else "smpte2084"
+    return (f"zscale=tin={tin}:min=bt2020nc:pin=bt2020:rin=tv:t=linear:npl=100,format=gbrpf32le,"
+            "zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
 
 
 # Décodage matériel : codecs que la carte sait décoder (NVDEC / D3D11VA)
@@ -396,11 +461,16 @@ class Encoder:
         _v = next((s for s in streams if s.get("codec_type") == "video"
                    and not (s.get("disposition") or {}).get("attached_pic")), {})
         if not job.audio_only and job.codec != "hevc" and (_v.get("codec_name") or "").lower() == "hevc":
-            # Jamais de passage H.265 → H.264 (plus lourd, sans intérêt)
-            job.codec = "hevc"
-            plan.append("source déjà en H.265 : reste en H.265 (pas de passage en H.264)")
-        if not job.audio_only and job.codec != "hevc" and is_hdr_stream(_v):
+            if job.local:
+                # « Parcourir local… » : passage en H.264 demandé explicitement (compatibilité, taille)
+                plan.append("source H.265 → H.264 (conversion locale demandée)")
+            else:
+                # Plex : jamais de passage H.265 → H.264 (plus lourd, sans intérêt)
+                job.codec = "hevc"
+                plan.append("source déjà en H.265 : reste en H.265 (pas de passage en H.264)")
+        if not job.audio_only and job.codec != "hevc" and is_hdr_stream(_v) and not job.local:
             # H.264 ne garde pas le HDR : l'image serait affichée trop sombre → H.265 imposé
+            # (en conversion locale : HDR converti en SDR, voir _video_args)
             job.codec = "hevc"
             plan.append("source HDR : H.265 imposé pour conserver le HDR (H.264 l'assombrirait)")
         codec_info = SUPPORTED_CODECS.get(job.codec, SUPPORTED_CODECS["hevc"])
@@ -455,11 +525,17 @@ class Encoder:
             w, h = int(v0.get("width") or 0), int(v0.get("height") or 0)
             plan.insert(0, f"vidéo copiée sans réencodage ({vc or '?'} {w}x{h})")
         else:
-            cap = job.cap_kbps or video_bitrate_cap(info, v0, job.codec, optimize_hevc=job.optimize_hevc)
+            if job.cap_kbps:
+                cap = job.cap_kbps
+            elif job.local:
+                cap = local_video_cap(info, v0, job.codec, job.max_height, optimize_hevc=job.optimize_hevc)
+            else:
+                cap = video_bitrate_cap(info, v0, job.codec, optimize_hevc=job.optimize_hevc)
             if cap:
                 src_k = source_video_kbps(info, v0)
                 plan.append(f"débit vidéo plafonné à {cap} kb/s"
-                            + (f" (source ≈ {src_k} kb/s)" if src_k else "") + " — le fichier ne peut pas grossir")
+                            + (f" (source ≈ {src_k} kb/s)" if src_k else "")
+                            + ("" if cap > src_k > 0 else " — le fichier ne peut pas grossir"))
             hw = self._video_args(cmd, plan, job, v0, hw, is_hevc, mp4, codec_info, cap)
         self._audio_args(cmd, plan, job, audios, streams, mp4)
 
@@ -492,14 +568,22 @@ class Encoder:
         pix_src = (v0.get("pix_fmt") or "").lower()
         ten_bit = any(t in pix_src for t in ("10le", "10be", "12le", "12be", "p010"))
         hdr = is_hdr_stream(v0)
+        tonemap = hdr and not is_hevc and job.local   # local H.264 : HDR → SDR
         vfilters: List[str] = []
         if job.deinterlace and (v0.get("field_order") or "") in INTERLACED_ORDERS:
             vfilters.append("bwdif=mode=send_frame:deint=interlaced")
             plan.append("vidéo entrelacée → désentrelacement")
         w, h = int(v0.get("width") or 0), int(v0.get("height") or 0)
-        if (w % 2) or (h % 2):
+        size = scaled_size(v0, job.max_height) if (job.local and not is_hevc) else None
+        if size:
+            vfilters.append(f"scale={size[0]}:{size[1]}:flags=lanczos,setsar=1")
+            plan.append(f"résolution réduite {w}x{h} → {size[0]}x{size[1]} ({job.max_height}p)")
+        elif (w % 2) or (h % 2):
             vfilters.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
             plan.append(f"dimensions impaires {w}x{h} → arrondies")
+        if tonemap:
+            vfilters.append(tonemap_filter(v0))
+            plan.append("HDR → SDR (tone mapping) : couleurs adaptées aux écrans non HDR")
         if vfilters:
             cmd += ["-vf", ",".join(vfilters)]
 
@@ -518,7 +602,7 @@ class Encoder:
 
         keep_10bit = ten_bit and is_hevc
         if ten_bit and not is_hevc:
-            plan.append("source 10 bits → 8 bits (H.264)" + (" — HDR perdu, préférez H.265" if hdr else ""))
+            plan.append("source 10 bits → 8 bits (H.264)" + (" — HDR perdu, préférez H.265" if hdr and not tonemap else ""))
         if hw == "none":
             pix_out = "yuv420p10le" if keep_10bit else "yuv420p"
         else:
@@ -561,12 +645,13 @@ class Encoder:
         for key, opt in (("color_primaries", "-color_primaries"),
                          ("color_transfer", "-color_trc"),
                          ("color_space", "-colorspace")):
-            val = v0.get(key)
+            val = "bt709" if tonemap else v0.get(key)
             if val and val not in ("unknown", "reserved"):
                 cmd += [opt, val]
         if mp4:
             cmd += ["-tag:v", codec_info.get("tag", "")] if codec_info.get("tag") else []
-        plan.insert(0, f"vidéo : {v0.get('codec_name', '?')} {w}x{h} → {vcodec}"
+        out_wh = f" {size[0]}x{size[1]}" if size else ""
+        plan.insert(0, f"vidéo : {v0.get('codec_name', '?')} {w}x{h} → {vcodec}{out_wh}"
                        f" ({'10' if keep_10bit else '8'} bits{', HDR' if hdr and keep_10bit else ''},"
                        f" image-clé / {gop} images)")
         return hw

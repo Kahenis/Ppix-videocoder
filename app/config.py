@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "Ppix-Videocoder"
-APP_VERSION = "1.8.6"
+APP_VERSION = "1.8.7"
 CLIENT_IDENTIFIER = "ppix-videocoder-windows-v1"
 KEYRING_SERVICE = "Ppix-Videocoder"
 KEYRING_USER = "plex-token"

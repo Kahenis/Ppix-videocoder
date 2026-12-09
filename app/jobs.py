@@ -72,13 +72,15 @@ def default_local_destination(src: str) -> str:
 
 
 def make_local_job(src: str, codec: str, audio_target: str, audio_layout: str, dest: str,
-                   delete_original: bool = False, info: Optional[dict] = None) -> EncodeJob:
+                   delete_original: bool = False, info: Optional[dict] = None,
+                   max_height: int = 0) -> EncodeJob:
     """Job « Parcourir local » : fichier hors Plex, réglages choisis dans l'assistant."""
     src_cont = PurePath(src.replace("\\", "/")).suffix.lstrip(".").lower()
     job = EncodeJob(video_path=src, codec=codec if codec in SUPPORTED_CODECS else "hevc",
                     source_container=src_cont, plex_path=src, local=True,
                     audio_target=audio_target, audio_layout=audio_layout,
                     delete_original=delete_original, final_path=dest)
+    job.max_height = int(max_height or 0) if job.codec == "h264" else 0   # réduction : H.264 uniquement
     v = next((s for s in (info or {}).get("streams") or [] if s.get("codec_type") == "video"), {})
     try:
         job.original_size = os.path.getsize(src)
