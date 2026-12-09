@@ -165,11 +165,11 @@ def fake_mount(monkeypatch):
 def test_parse_vts_ifo_duration_and_palette(tmp_path):
     p = tmp_path / "VTS_01_0.IFO"
     p.write_bytes(build_vts_ifo([65, 6702]))              # bonus 1 min 05, film 1 h 51 min 42
-    dur, pal = iso.parse_vts_ifo(str(p))
-    assert dur == 6702
+    dur, pal, total = iso.parse_vts_ifo(str(p))
+    assert dur == 6702 and total == 6702 + 65
     assert pal[0] == "ffffff" and pal[1] == "000000" and len(pal) == 16
     p.write_bytes(b"pas un IFO")
-    assert iso.parse_vts_ifo(str(p)) == (0.0, [])
+    assert iso.parse_vts_ifo(str(p)) == (0.0, [], 0.0)
 
 
 def test_parse_mpls(tmp_path):
@@ -187,7 +187,7 @@ def test_dvd_main_title(tmp_path):
             (vts / f"VTS_{n:02d}_{k}.VOB").write_bytes(b"\0" * 4096)
         (vts / f"VTS_{n:02d}_0.IFO").write_bytes(build_vts_ifo(durs))
     t = iso.find_main_title(str(tmp_path))
-    assert t.kind == "dvd" and t.duration == 5400 and t.kind_label == "DVD"
+    assert t.kind == "dvd" and t.duration == 5400 and t.max_duration == 5460 and t.kind_label == "DVD"
     assert [os.path.basename(c) for c in t.clips] == ["VTS_02_1.VOB", "VTS_02_2.VOB", "VTS_02_3.VOB"]
     assert t.label == "VTS_02 · 3 fichiers VOB" and t.size == 3 * 4096 and t.palette[0] == "ffffff"
     url = iso.input_url("E:\\", t.clips)
@@ -287,6 +287,30 @@ def test_dvd_command_palette_and_genpts():
     assert "-fflags" not in cmd and "-palette:s" not in cmd
 
 
+# ---------------------------------------------------------------- vérification de la durée
+def _validate(monkeypatch, tmp_path, out_seconds, src_probe_seconds=161.0, lo=7100.0, hi=7230.0):
+    """Vérification d'un encodage ISO : ffprobe se trompe sur la source (VOB enchaînés)."""
+    out = tmp_path / "out.mkv"
+    out.write_bytes(b"\0" * 4096)
+    enc = Encoder()
+    monkeypatch.setattr(enc, "probe", lambda p: {"streams": [{"codec_type": "video"}, {"codec_type": "audio"}],
+                                                 "format": {"duration": str(out_seconds)}})
+    monkeypatch.setattr(enc, "keyframe_max_gap", lambda p, d: 2.0)
+    monkeypatch.setattr(enc, "black_output_check", lambda s, o, d: "")
+    job = _dvd_job(output_path=str(out), expected_duration=lo, expected_max_duration=hi)
+    src = {"streams": [{"codec_type": "video"}, {"codec_type": "audio"}], "format": {"duration": str(src_probe_seconds)}}
+    return enc._validate_output(job, src, src_probe_seconds)
+
+
+def test_iso_duration_uses_disc_not_ffprobe(monkeypatch, tmp_path):
+    """Cas réel (Omar et Fred, le spectacle) : 7104 s encodées, ffprobe annonçait 161 s → refusé à tort."""
+    assert _validate(monkeypatch, tmp_path, 7104) == ""
+    assert _validate(monkeypatch, tmp_path, 7220) == ""                       # bonus du même jeu inclus
+    assert "tronqué" in _validate(monkeypatch, tmp_path, 3000)                # encodage interrompu
+    assert "au plus" in _validate(monkeypatch, tmp_path, 9000)
+    assert _validate(monkeypatch, tmp_path, 7104, lo=0, hi=0) == ""           # IFO sans durée : pas de contrôle
+
+
 # ---------------------------------------------------------------- encodages réels
 def _run(job):
     finalize_job_settings(job, dict(DEFAULT_SETTINGS, hardware_accel="none", preset="ultrafast"), "none")
@@ -309,7 +333,8 @@ def test_real_dvd_iso_to_h264_and_delete_iso(tmp_path, fake_mount):
     assert sorted(s["codec_name"] for s in info["streams"]) == ["ac3", "dvd_subtitle", "mpeg2video"]
     dest = tmp_path / "Mariage.mkv"
     job = make_iso_job(iso_file, disc, "h264", "copy", "keep", str(dest), delete_original=True, info=info)
-    assert job.video_path == iso_file and job.expected_duration == 0
+    assert job.video_path == iso_file
+    assert job.expected_duration == 4 and job.expected_max_duration == 5    # IFO : film 4 s + bonus 1 s
     _run(job)
     assert job.status == "done", job.message
     assert job.video_path == iso_file                     # l'original est l'ISO, pas le lecteur monté
@@ -335,7 +360,7 @@ def test_real_bluray_iso_to_hevc_keeps_iso(tmp_path, fake_mount):
     assert disc.kind == "bluray" and disc.duration == 4 and len(disc.clips) == 2
     dest = tmp_path / "Concert.mkv"
     job = make_iso_job(iso_file, disc, "hevc", "aac", "stereo", str(dest), info=info)
-    assert job.expected_duration == 4
+    assert job.expected_duration == job.expected_max_duration == 4
     _run(job)
     assert job.status == "done", job.message
     assert Encoder.save_local(job), job.message

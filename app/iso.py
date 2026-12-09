@@ -37,10 +37,11 @@ class IsoError(Exception):
 class DiscTitle:
     kind: str                         # "dvd" / "bluray"
     clips: List[str]                  # chemins relatifs à la racine du disque, dans l'ordre
-    duration: float = 0.0             # secondes (0 = inconnue)
+    duration: float = 0.0             # secondes (0 = inconnue) : titre le plus long / liste de lecture
     label: str = ""                   # « VTS_01 · 3 fichiers VOB », « 00800.mpls · 2 clips »
     size: int = 0                     # octets des fichiers du film
     palette: List[str] = field(default_factory=list)   # DVD : 16 couleurs RRGGBB (sous-titres)
+    max_duration: float = 0.0         # DVD : somme des titres du jeu (bonus inclus) — borne haute
 
     @property
     def kind_label(self) -> str:
@@ -88,20 +89,24 @@ def _ycrcb_to_rgb(y: int, cr: int, cb: int) -> str:
     return "".join(f"{max(0, min(255, int(round(c)))):02x}" for c in (r, g, b))
 
 
-def parse_vts_ifo(path: str) -> Tuple[float, List[str]]:
-    """(durée du PGC le plus long en s, palette 16 couleurs RRGGBB) d'un VTS_xx_0.IFO."""
+def parse_vts_ifo(path: str) -> Tuple[float, List[str], float]:
+    """(durée du PGC le plus long, palette 16 couleurs RRGGBB, somme des PGC) d'un VTS_xx_0.IFO.
+
+    Ces durées servent de référence : ffprobe estime très mal la durée de VOB enchaînés
+    (horodatages qui repartent à zéro d'une cellule à l'autre).
+    """
     try:
         with open(path, "rb") as f:
             data = f.read(4 * 1024 * 1024)
     except OSError:
-        return 0.0, []
+        return 0.0, [], 0.0
     if not data.startswith(b"DVDVIDEO-VTS") or len(data) < 0xD0:
-        return 0.0, []
+        return 0.0, [], 0.0
     pgcit = struct.unpack(">I", data[0xCC:0xD0])[0] * SECTOR
     if pgcit + 8 > len(data):
-        return 0.0, []
+        return 0.0, [], 0.0
     n = struct.unpack(">H", data[pgcit:pgcit + 2])[0]
-    best, palette = 0.0, []
+    best, palette, total = 0.0, [], 0.0
     for i in range(min(n, 999)):
         srp = pgcit + 8 + i * 8
         if srp + 8 > len(data):
@@ -110,11 +115,12 @@ def parse_vts_ifo(path: str) -> Tuple[float, List[str]]:
         if pgc + 0xA4 + 64 > len(data):
             continue
         dur = _pgc_seconds(data[pgc + 4:pgc + 8])
+        total += dur
         if dur > best:
             best = dur
             lut = data[pgc + 0xA4:pgc + 0xA4 + 64]
             palette = [_ycrcb_to_rgb(lut[k + 1], lut[k + 2], lut[k + 3]) for k in range(0, 64, 4)]
-    return best, palette
+    return best, palette, total
 
 
 def dvd_main_title(root: str) -> Optional[DiscTitle]:
@@ -132,9 +138,10 @@ def dvd_main_title(root: str) -> Optional[DiscTitle]:
             continue
         size = sum(os.path.getsize(p) for p in vobs)
         ifo = _child(vts, f"VTS_{n:02d}_0.IFO")
-        dur, palette = parse_vts_ifo(ifo) if ifo else (0.0, [])
+        dur, palette, total = parse_vts_ifo(ifo) if ifo else (0.0, [], 0.0)
         t = DiscTitle("dvd", [_rel(root, p) for p in vobs], dur,
-                      f"VTS_{n:02d} · {len(vobs)} fichier{'s' if len(vobs) > 1 else ''} VOB", size, palette)
+                      f"VTS_{n:02d} · {len(vobs)} fichier{'s' if len(vobs) > 1 else ''} VOB", size, palette,
+                      max_duration=max(total, dur))
         if best is None or (t.duration, t.size) > (best.duration, best.size):
             best = t
     return best

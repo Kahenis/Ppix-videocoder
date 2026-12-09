@@ -104,8 +104,10 @@ def make_iso_job(iso_path: str, disc, codec: str, audio_target: str, audio_layou
     job.iso_kind = disc.kind
     job.iso_clips = list(disc.clips)
     job.iso_palette = list(disc.palette)
-    # Blu-ray : durée exacte de la liste de lecture ; DVD : celle mesurée par ffprobe
-    job.expected_duration = disc.duration if disc.kind == "bluray" else 0.0
+    # durée de référence lue sur le disque (ffprobe se trompe sur des VOB / m2ts enchaînés) :
+    # Blu-ray = liste de lecture ; DVD = titre le plus long, au plus tous les titres du jeu
+    job.expected_duration = float(disc.duration or 0.0)
+    job.expected_max_duration = float(getattr(disc, "max_duration", 0.0) or disc.duration or 0.0)
     return job
 
 

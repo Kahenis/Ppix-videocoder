@@ -86,7 +86,8 @@ class EncodeJob:
     iso_kind: str = ""                  # dvd / bluray
     iso_clips: List[str] = field(default_factory=list)    # morceaux du film, relatifs à la racine
     iso_palette: List[str] = field(default_factory=list)  # DVD : palette des sous-titres (IFO)
-    expected_duration: float = 0.0      # durée du film lue sur le disque (Blu-ray), 0 = ffprobe
+    expected_duration: float = 0.0      # durée du film lue sur le disque (IFO / MPLS), 0 = inconnue
+    expected_max_duration: float = 0.0  # DVD : durée maximale (tous les titres du jeu enchaînés)
     dvdsub_copy: bool = False           # repli : sous-titres DVD copiés sans leur palette
     hwdec_used: str = ""                # décodeur matériel réellement utilisé (cuda, d3d11va…)
     low_priority: bool = True
@@ -1042,9 +1043,20 @@ class Encoder:
         if src_info and out_a < src_a:
             return f"{out_a} piste(s) audio au lieu de {src_a}"
         out_d = self.probe_duration(out)
-        if src_duration > 0 and out_d > 0:
-            # disque : durée moins précise (VOB / m2ts enchaînés)
-            tol = max(5.0, src_duration * 0.03) if job.iso_path else max(2.0, src_duration * 0.01)
+        if job.iso_path:
+            # disque : référence lue sur le disque (IFO / MPLS), jamais ffprobe (durée de VOB / m2ts
+            # enchaînés très mal estimée). DVD : entre le titre le plus long et tous les titres du jeu.
+            lo = job.expected_duration
+            hi = max(job.expected_max_duration, lo)
+            if lo > 0 and out_d > 0:
+                if out_d < lo - max(5.0, lo * 0.03):
+                    return f"durée {out_d:.0f}s au lieu de {lo:.0f}s (fichier tronqué)"
+                if out_d > hi + max(5.0, hi * 0.03):
+                    return f"durée {out_d:.0f}s au lieu de {hi:.0f}s au plus"
+            elif out_d > 0:
+                log(f"Durée du disque inconnue : vérification de durée sautée ({out_d:.0f}s encodées)", level="WARN")
+        elif src_duration > 0 and out_d > 0:
+            tol = max(2.0, src_duration * 0.01)
             if abs(out_d - src_duration) > tol:
                 return f"durée {out_d:.0f}s au lieu de {src_duration:.0f}s"
         if job.audio_only:
