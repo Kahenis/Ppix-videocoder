@@ -897,7 +897,8 @@ class App(ctk.CTk):
                 job.audio_target, job.audio_target)
             lay = {"5.1": " 5.1", "stereo": " stéréo"}.get(job.audio_layout, "")
             cont = (Path(job.final_path).suffix.lstrip(".") or "mkv").lower()
-            new = f"{CODEC_CHOICE_LABELS.get(job.codec, job.codec)} {cont} · {aud}{lay}"
+            res = f" {job.max_height}p" if job.max_height else ""
+            new = f"{CODEC_CHOICE_LABELS.get(job.codec, job.codec)}{res} {cont} · {aud}{lay}"
             if job.hw_used:
                 new += f" · {HARDWARE_SHORT.get(job.hw_used, job.hw_used)}"
             return f"Local · {src}/{job.source_container}", new
@@ -1144,6 +1145,7 @@ class App(ctk.CTk):
     def _needs_hevc_confirm(job: EncodeJob) -> bool:
         vinfo = getattr(job, "_video_info", None)
         return (not job.audio_only and not job.optimize_hevc and not getattr(job, "_repair", False)
+                and not job.local   # « Parcourir local… » : choix déjà fait dans l'assistant
                 and normalize_codec(getattr(vinfo, "video_codec", "") or "") == "hevc")
 
     def _hevc_decision(self, jobs: List[EncodeJob], optimize: bool):
@@ -1262,6 +1264,9 @@ class App(ctk.CTk):
             return True
 
     def _is_bigger(self, job: EncodeJob) -> bool:
+        if job.local and job.codec == "h264" and normalize_codec(
+                getattr(getattr(job, "_video_info", None), "video_codec", "") or "") == "hevc":
+            return False   # H.265 → H.264 demandé : un fichier plus gros est attendu (et annoncé)
         return bool(self.settings.get("skip_if_bigger", True)) and job.output_size >= job.original_size > 0
 
     def _discard_bigger(self, job: EncodeJob, name: str):

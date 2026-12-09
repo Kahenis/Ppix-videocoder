@@ -1,7 +1,8 @@
 """« Parcourir local… » : conversion d'un fichier choisi sur le disque, hors Plex.
 
 Assistant en 3 étapes dans une seule fenêtre :
-  1. Vidéo : H.265 ou H.264
+  1. Vidéo : H.265 ou H.264 (y compris H.265 → H.264) ; en H.264, résolution
+     conservée ou réduite (1080p / 720p), 10 bits → 8 bits et HDR → SDR automatiques
   2. Audio : format (conserver, AAC, AC3, E-AC3, MP3) et canaux (conserver, 5.1, stéréo)
   3. Destination : par défaut le fichier d'origine (remplacement sécurisé)
 puis le fichier entre dans la file et la conversion démarre.
@@ -17,7 +18,8 @@ from typing import Any, Dict
 import customtkinter as ctk
 
 from .config import is_light_hevc
-from .encoder import LOCAL_AUDIO_BITRATES, is_hdr_stream, source_video_kbps, video_bitrate_cap
+from .encoder import (LOCAL_AUDIO_BITRATES, is_hdr_stream, local_resolution_choices, local_video_cap,
+                      scaled_size, source_video_kbps, video_bitrate_cap)
 from .jobs import container_for_path, default_local_destination, make_local_job
 from .logger import log
 from .theme import ACCENT, ACCENT_HOVER, BG, CARD, MUTED, PANEL, TEXT, WARN
@@ -94,6 +96,7 @@ class LocalConvertDialog:
         self.path = path
         self.info: Dict[str, Any] = {}
         self.codec = app.settings.get("preferred_codec", "hevc")
+        self.resolution = 0            # H.264 : 0 = conserver, 1080 / 720 = réduction
         self.audio_target = "copy"
         self.audio_layout = "keep"
         self.dest = default_local_destination(path)
@@ -104,8 +107,8 @@ class LocalConvertDialog:
         self.src_video: Dict[str, Any] = {}
         w = self.win = ctk.CTkToplevel(app)
         w.title("Convertir un fichier local")
-        w.geometry("660x560")
-        w.minsize(620, 540)
+        w.geometry("660x640")
+        w.minsize(620, 600)
         w.configure(fg_color=BG)
         w.transient(app)
         w.after(150, w.lift)
@@ -169,7 +172,8 @@ class LocalConvertDialog:
         self.lbl_step.configure(text=f"Étape {step + 1} / 3")
         self.btn_back.configure(state="normal" if step > 0 else "disabled")
         self.btn_next.configure(text="Lancer la conversion" if step == 2
-                                else "Optimiser →" if step == 0 and self.src_hevc else "Suivant →")
+                                else "Optimiser →" if step == 0 and self.src_hevc and self.codec == "hevc"
+                                else "Suivant →")
         [self._step_video, self._step_audio, self._step_dest][step]()
 
     def _choice_buttons(self, parent, choices, current, on_pick, width=260):
@@ -177,6 +181,8 @@ class LocalConvertDialog:
 
         def paint():
             for k, b in btns.items():
+                if not b.winfo_exists():
+                    return          # étape redessinée par on_pick (changement de codec)
                 sel = k == current["v"]
                 b.configure(fg_color=ACCENT if sel else "#333", text_color="#111" if sel else TEXT)
 
@@ -198,19 +204,89 @@ class LocalConvertDialog:
         self.video_buttons = self._choice_buttons(
             self.body, [("hevc", "H.265 (HEVC) — fichier plus léger, recommandé"),
                         ("h264", "H.264 (AVC) — compatible avec tout")],
-            cur, lambda k: setattr(self, "codec", k), width=420)
-        if self.src_hevc:
-            self.video_buttons["h264"].configure(state="disabled")
-            ctk.CTkLabel(self.body, text="Source déjà en H.265 : passage en H.264 non proposé.",
-                         text_color=MUTED, wraplength=560, justify="left").pack(anchor="w", padx=16, pady=(6, 0))
+            cur, self._pick_codec, width=420)
+        self.resolution_buttons = {}
+        self.lbl_estimate = None
+        if self.codec == "h264":
+            self._step_video_h264()
+        elif self.src_hevc:
             q, color = self.optimize_question()
             self.lbl_optimize = ctk.CTkLabel(self.body, text=q, text_color=color, wraplength=580, justify="left",
                                              font=ctk.CTkFont(weight="bold"))
             self.lbl_optimize.pack(anchor="w", padx=16, pady=(10, 4))
         elif self.hdr:
-            self.video_buttons["h264"].configure(state="disabled")
-            ctk.CTkLabel(self.body, text="Source HDR : H.265 obligatoire (le H.264 donnerait une image trop sombre).",
-                         text_color=WARN, wraplength=560, justify="left").pack(anchor="w", padx=16, pady=6)
+            ctk.CTkLabel(self.body, text="Source HDR : conservée en H.265 10 bits.",
+                         text_color=MUTED, wraplength=560, justify="left").pack(anchor="w", padx=16, pady=6)
+
+    def _pick_codec(self, codec: str):
+        if codec != self.codec:
+            self.codec = codec
+            self.show_step(0)      # options propres au codec (résolution, optimisation H.265)
+
+    def resolution_options(self):
+        """[(0, « Conserver (3840x2160) »), (1080, « 1080p — 1920x1080 »), …] selon la source."""
+        v = self.src_video
+        w, h = int(v.get("width") or 0), int(v.get("height") or 0)
+        opts = [(0, f"Conserver ({w}x{h})" if w and h else "Conserver")]
+        for hgt in local_resolution_choices(v):
+            ow, oh = scaled_size(v, hgt)
+            opts.append((hgt, f"{hgt}p — {ow}x{oh}"))
+        return opts
+
+    def _step_video_h264(self):
+        opts = self.resolution_options()
+        if self.resolution not in dict(opts):
+            self.resolution = 0
+        if len(opts) > 1:
+            ctk.CTkLabel(self.body, text="Résolution :", text_color=TEXT,
+                         font=ctk.CTkFont(weight="bold")).pack(anchor="w", padx=16, pady=(12, 4))
+            row = ctk.CTkFrame(self.body, fg_color=PANEL)
+            row.pack(anchor="w")
+
+            def pick(k):
+                self.resolution = k
+                self._refresh_estimate()
+            self.resolution_buttons = self._choice_buttons(row, opts, {"v": self.resolution}, pick, width=260)
+        notes = []
+        if self.src_hevc:
+            notes.append("Passage H.265 → H.264 : le H.264 compresse moins bien ; à résolution égale, "
+                         "le fichier sera plus gros.")
+        pix = (self.src_video.get("pix_fmt") or "").lower()
+        if self.hdr:
+            notes.append("Source HDR : convertie en SDR 8 bits (couleurs adaptées aux écrans non HDR).")
+        elif any(t in pix for t in ("10le", "10be", "12le", "12be", "p010")):
+            notes.append("Source 10 bits : convertie en 8 bits.")
+        if notes:
+            ctk.CTkLabel(self.body, text="\n".join(notes), text_color=MUTED, wraplength=580,
+                         justify="left").pack(anchor="w", padx=16, pady=(8, 0))
+        self.lbl_estimate = ctk.CTkLabel(self.body, text="", text_color=TEXT, wraplength=580, justify="left",
+                                         font=ctk.CTkFont(weight="bold"))
+        self.lbl_estimate.pack(anchor="w", padx=16, pady=(8, 4))
+        self._refresh_estimate()
+
+    def estimate_text(self):
+        """Taille maximale estimée pour le codec et la résolution choisis : (texte, couleur)."""
+        v = self.src_video
+        cap = local_video_cap(self.info, v, self.codec, self.resolution if self.codec == "h264" else 0)
+        dur = self.app.encoder.probe_duration(self.info)
+        try:
+            size = os.path.getsize(self.path)
+        except OSError:
+            size = 0
+        if not (cap and dur and size):
+            return "", TEXT
+        src_k = source_video_kbps(self.info, v)
+        other = max(0.0, size - src_k * 1000 / 8 * dur)        # audio, sous-titres
+        est = cap * 1000 / 8 * dur + other
+        txt = f"Taille estimée : au plus ≈ {_fmt_size(est)} (source : {_fmt_size(size)})"
+        if est > size:
+            return txt + "\n⚠ Plus gros que l'original : réduisez la résolution pour gagner de la place.", WARN
+        return txt, TEXT
+
+    def _refresh_estimate(self):
+        if self.lbl_estimate is not None and self.lbl_estimate.winfo_exists():
+            txt, color = self.estimate_text()
+            self.lbl_estimate.configure(text=txt, text_color=color)
 
     def optimize_question(self):
         """« Ce fichier est déjà en H.265 (12,4 Mb/s · 8,6 Go). Voulez-vous l'optimiser ? »"""
@@ -382,15 +458,16 @@ class LocalConvertDialog:
         if parent and not os.path.isdir(parent):
             self.dest_note.configure(text=f"Dossier introuvable : {parent}", text_color=WARN)
             return False
-        job = make_local_job(self.path, "hevc" if self.src_hevc else self.codec, self.audio_target,
+        job = make_local_job(self.path, self.codec, self.audio_target,
                              self.audio_layout, self.dest,
                              delete_original=self.delete_original and not self._is_same_file(self.dest),
-                             info=self.info)
-        job.optimize_hevc = self.src_hevc   # confirmé par « Optimiser → »
+                             info=self.info, max_height=self.resolution if self.codec == "h264" else 0)
+        job.optimize_hevc = self.src_hevc and self.codec == "hevc"   # confirmé par « Optimiser → »
         if not self.app.queue.add(job):
             self.lbl_info.configure(text="Ce fichier est déjà dans la file d'encodage.", text_color=WARN)
             return False
-        log(f"Conversion locale : {self.path} → {self.dest} ({self.codec}, audio {self.audio_target}/"
+        res = f" {job.max_height}p" if job.max_height else ""
+        log(f"Conversion locale : {self.path} → {self.dest} ({self.codec}{res}, audio {self.audio_target}/"
             f"{self.audio_layout}, supprimer l'original={job.delete_original})")
         self.app._log(f"Conversion locale ajoutée : {PurePath(self.path.replace(chr(92), '/')).name}")
         self.close()

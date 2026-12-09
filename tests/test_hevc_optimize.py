@@ -67,7 +67,8 @@ def test_local_wizard_hevc_and_queue_confirm(tmp_path, monkeypatch):
         dlg = app._local_dialog
         assert pump(app, lambda: str(dlg.btn_next.cget("state")) == "normal", 30)
         assert dlg.src_hevc and dlg.codec == "hevc"
-        assert str(dlg.video_buttons["h264"].cget("state")) == "disabled"
+        # conversion locale : H.265 → H.264 proposé (voir test_local_downgrade), H.265 par défaut
+        assert str(dlg.video_buttons["h264"].cget("state")) == "normal"
         assert "Voulez-vous l'optimiser" in dlg.lbl_optimize.cget("text")
         assert "Taille estimée" in dlg.lbl_optimize.cget("text")
         assert dlg.btn_next.cget("text") == "Optimiser →"
