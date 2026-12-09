@@ -6,6 +6,9 @@ Assistant en 3 étapes dans une seule fenêtre :
   2. Audio : format (conserver, AAC, AC3, E-AC3, MP3) et canaux (conserver, 5.1, stéréo)
   3. Destination : par défaut le fichier d'origine (remplacement sécurisé)
 puis le fichier entre dans la file et la conversion démarre.
+
+« Conv ISO » : même assistant pour le film principal d'une image disque DVD / Blu-ray
+(ISO montée par Windows le temps de l'analyse, puis de l'encodage — voir app/iso.py).
 """
 from __future__ import annotations
 
@@ -13,14 +16,14 @@ import os
 import threading
 from pathlib import PurePath
 from tkinter import filedialog
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import customtkinter as ctk
 
 from .config import is_light_hevc
 from .encoder import (LOCAL_AUDIO_BITRATES, is_hdr_stream, local_resolution_choices, local_video_cap,
                       scaled_size, source_video_kbps, video_bitrate_cap)
-from .jobs import container_for_path, default_local_destination, make_local_job
+from .jobs import container_for_path, default_local_destination, make_iso_job, make_local_job
 from .logger import log
 from .theme import ACCENT, ACCENT_HOVER, BG, CARD, MUTED, PANEL, TEXT, WARN
 
@@ -36,6 +39,7 @@ AUDIO_CHOICES = [
     ("eac3", "E-AC3 — Dolby Digital Plus"),
     ("mp3", "MP3"),
 ]
+ISO_TYPES = [("Images disque DVD / Blu-ray", "*.iso *.ISO"), ("Tous les fichiers", "*.*")]
 LAYOUT_CHOICES = [("keep", "Conserver les canaux"), ("5.1", "5.1"), ("stereo", "Stéréo")]
 
 
@@ -53,7 +57,8 @@ def _fmt_dur(s: float) -> str:
     return f"{h}h{m:02d}" if h else f"{m} min {sec:02d} s"
 
 
-def describe_source(info: Dict[str, Any], path: str, encoder) -> str:
+def describe_source(info: Dict[str, Any], path: str, encoder, size: Optional[int] = None,
+                    duration: Optional[float] = None) -> str:
     streams = info.get("streams") or []
     v = next((s for s in streams if s.get("codec_type") == "video"
               and not (s.get("disposition") or {}).get("attached_pic")), {})
@@ -69,12 +74,13 @@ def describe_source(info: Dict[str, Any], path: str, encoder) -> str:
     n_subs = sum(1 for s in streams if s.get("codec_type") == "subtitle")
     if n_subs:
         parts.append(f"{n_subs} sous-titre(s)")
-    try:
-        size = os.path.getsize(path)
-    except OSError:
-        size = 0
+    if size is None:
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            size = 0
     parts.append(_fmt_size(size))
-    parts.append(_fmt_dur(encoder.probe_duration(info)))
+    parts.append(_fmt_dur(duration or encoder.probe_duration(info)))
     return " · ".join(parts)
 
 
@@ -90,23 +96,37 @@ def ask_local_file(app) -> None:
     LocalConvertDialog(app, path)
 
 
+def ask_iso_file(app) -> None:
+    """« Conv ISO » : choix de l'image disque, puis le même assistant."""
+    initial = app.settings.get("last_iso_dir") or app.settings.get("last_local_dir") or os.path.expanduser("~")
+    path = filedialog.askopenfilename(parent=app, title="Choisir une image disque (ISO) à convertir",
+                                      initialdir=initial, filetypes=ISO_TYPES)
+    if not path:
+        return
+    path = os.path.normpath(path)
+    app.settings["last_iso_dir"] = os.path.dirname(path)
+    LocalConvertDialog(app, path, iso=True)
+
+
 class LocalConvertDialog:
-    def __init__(self, app, path: str):
+    def __init__(self, app, path: str, iso: bool = False):
         self.app = app
         self.path = path
+        self.iso = iso                 # « Conv ISO » : path = l'image disque
+        self.disc = None               # iso.DiscTitle du film principal
         self.info: Dict[str, Any] = {}
         self.codec = app.settings.get("preferred_codec", "hevc")
         self.resolution = 0            # H.264 : 0 = conserver, 1080 / 720 = réduction
         self.audio_target = "copy"
         self.audio_layout = "keep"
         self.dest = default_local_destination(path)
-        self.delete_original = self._same_stem_same_folder(self.dest)
+        self.delete_original = False if iso else self._same_stem_same_folder(self.dest)
         self.step = 0
         self.hdr = False
         self.src_hevc = False          # source déjà en H.265 → question « optimiser ? »
         self.src_video: Dict[str, Any] = {}
         w = self.win = ctk.CTkToplevel(app)
-        w.title("Convertir un fichier local")
+        w.title("Convertir une image disque (ISO)" if iso else "Convertir un fichier local")
         w.geometry("660x640")
         w.minsize(620, 600)
         w.configure(fg_color=BG)
@@ -114,7 +134,8 @@ class LocalConvertDialog:
         w.after(150, w.lift)
         ctk.CTkLabel(w, text=PurePath(path.replace("\\", "/")).name, font=ctk.CTkFont(size=16, weight="bold"),
                      text_color=ACCENT, wraplength=600, justify="left").pack(anchor="w", padx=16, pady=(14, 2))
-        self.lbl_info = ctk.CTkLabel(w, text="Analyse du fichier…", text_color=MUTED, wraplength=600,
+        self.lbl_info = ctk.CTkLabel(w, text="Montage et analyse de l'image disque…" if iso else "Analyse du fichier…",
+                                     text_color=MUTED, wraplength=600,
                                      justify="left")
         self.lbl_info.pack(anchor="w", padx=16)
         self.lbl_step = ctk.CTkLabel(w, text="", text_color=MUTED)
@@ -136,14 +157,33 @@ class LocalConvertDialog:
 
     # ------------------------------------------------------------------
     def _probe(self):
-        info = self.app.encoder.probe(self.path)
+        disc, err, info = None, "", {}
+        if self.iso:
+            from . import iso
+            try:
+                with iso.mounted(self.path) as root:
+                    disc = iso.find_main_title(root)
+                    info = self.app.encoder.probe(iso.input_url(root, disc.clips))
+            except iso.IsoError as e:
+                err = str(e)
+            except Exception as e:
+                err = f"Analyse de l'image disque impossible : {e}"
+                log(err, level="WARN")
+        else:
+            info = self.app.encoder.probe(self.path)
 
         def apply():
             if not self.win.winfo_exists():
                 return
             self.info = info
+            self.disc = disc
+            if err:
+                self.lbl_info.configure(text=err, text_color=WARN)
+                return
             if not info or not any(s.get("codec_type") == "video" for s in info.get("streams") or []):
-                self.lbl_info.configure(text="Ce fichier n'est pas une vidéo lisible par FFmpeg.", text_color=WARN)
+                self.lbl_info.configure(
+                    text=("Vidéo du disque illisible (disque protégé contre la copie ?)." if self.iso
+                          else "Ce fichier n'est pas une vidéo lisible par FFmpeg."), text_color=WARN)
                 return
             v = next(s for s in info["streams"] if s.get("codec_type") == "video")
             self.hdr = is_hdr_stream(v)
@@ -151,10 +191,28 @@ class LocalConvertDialog:
             self.src_video = v
             if self.hdr or self.src_hevc:
                 self.codec = "hevc"
-            self.lbl_info.configure(text=describe_source(info, self.path, self.app.encoder), text_color=TEXT)
+            desc = describe_source(info, self.path, self.app.encoder, size=self._src_size(),
+                                   duration=self._src_duration())
+            if disc:
+                desc = f"{disc.kind_label} · film principal {disc.label} · {desc}"
+            self.lbl_info.configure(text=desc, text_color=TEXT)
             self.btn_next.configure(state="normal")
             self.show_step(self.step)
         self.app._ui(apply)
+
+    def _src_size(self) -> int:
+        """Taille de la source : les fichiers du film pour une ISO (pas les bonus ni les menus)."""
+        if self.disc is not None:
+            return int(self.disc.size)
+        try:
+            return os.path.getsize(self.path)
+        except OSError:
+            return 0
+
+    def _src_duration(self) -> float:
+        if self.disc is not None and self.disc.duration:
+            return float(self.disc.duration)
+        return self.app.encoder.probe_duration(self.info)
 
     def _same_stem_same_folder(self, dest: str) -> bool:
         a, b = PurePath(self.path.replace("\\", "/")), PurePath(dest.replace("\\", "/"))
@@ -268,11 +326,8 @@ class LocalConvertDialog:
         """Taille maximale estimée pour le codec et la résolution choisis : (texte, couleur)."""
         v = self.src_video
         cap = local_video_cap(self.info, v, self.codec, self.resolution if self.codec == "h264" else 0)
-        dur = self.app.encoder.probe_duration(self.info)
-        try:
-            size = os.path.getsize(self.path)
-        except OSError:
-            size = 0
+        dur = self._src_duration()
+        size = self._src_size()
         if not (cap and dur and size):
             return "", TEXT
         src_k = source_video_kbps(self.info, v)
@@ -292,11 +347,8 @@ class LocalConvertDialog:
         """« Ce fichier est déjà en H.265 (12,4 Mb/s · 8,6 Go). Voulez-vous l'optimiser ? »"""
         v = self.src_video
         kbps = source_video_kbps(self.info, v)
-        try:
-            size = os.path.getsize(self.path)
-        except OSError:
-            size = 0
-        dur = self.app.encoder.probe_duration(self.info)
+        size = self._src_size()
+        dur = self._src_duration()
         cap = video_bitrate_cap(self.info, v, "hevc", optimize_hevc=True)
         est = size - max(0, (kbps - cap)) * 1000 / 8 * dur if (kbps and dur) else 0
         rate = f"{kbps / 1000:.1f} Mb/s · " if kbps else ""
@@ -429,10 +481,10 @@ class LocalConvertDialog:
             return
         same_stem = self._same_stem_same_folder(dest)
         name = PurePath(self.path.replace("\\", "/")).name
-        self.del_box.configure(text=f"Supprimer l'original « {name} » après vérification")
+        self.del_box.configure(text=f"Supprimer {'l’ISO' if self.iso else 'l’original'} « {name} » après vérification")
         self.del_box.pack(anchor="w", padx=16, pady=4)
         if changed:   # nouvelle destination : même nom dans le même dossier → l'original est remplacé
-            self.del_var.set(same_stem)
+            self.del_var.set(same_stem and not self.iso)   # ISO : case proposée, jamais cochée d'office
         self.delete_original = bool(self.del_var.get())
         exists = os.path.exists(dest)
         txt = f"Nouveau fichier {cont}" + (" — un fichier existant de ce nom sera écrasé." if exists else ".")
@@ -458,16 +510,20 @@ class LocalConvertDialog:
         if parent and not os.path.isdir(parent):
             self.dest_note.configure(text=f"Dossier introuvable : {parent}", text_color=WARN)
             return False
-        job = make_local_job(self.path, self.codec, self.audio_target,
-                             self.audio_layout, self.dest,
-                             delete_original=self.delete_original and not self._is_same_file(self.dest),
-                             info=self.info, max_height=self.resolution if self.codec == "h264" else 0)
+        delete = self.delete_original and not self._is_same_file(self.dest)
+        max_h = self.resolution if self.codec == "h264" else 0
+        if self.iso:
+            job = make_iso_job(self.path, self.disc, self.codec, self.audio_target, self.audio_layout,
+                               self.dest, delete_original=delete, info=self.info, max_height=max_h)
+        else:
+            job = make_local_job(self.path, self.codec, self.audio_target, self.audio_layout, self.dest,
+                                 delete_original=delete, info=self.info, max_height=max_h)
         job.optimize_hevc = self.src_hevc and self.codec == "hevc"   # confirmé par « Optimiser → »
         if not self.app.queue.add(job):
             self.lbl_info.configure(text="Ce fichier est déjà dans la file d'encodage.", text_color=WARN)
             return False
         res = f" {job.max_height}p" if job.max_height else ""
-        log(f"Conversion locale : {self.path} → {self.dest} ({self.codec}{res}, audio {self.audio_target}/"
+        log(f"Conversion {'ISO' if self.iso else 'locale'} : {self.path} → {self.dest} ({self.codec}{res}, audio {self.audio_target}/"
             f"{self.audio_layout}, supprimer l'original={job.delete_original})")
         self.app._log(f"Conversion locale ajoutée : {PurePath(self.path.replace(chr(92), '/')).name}")
         self.close()

@@ -27,7 +27,7 @@ from .encoder import HWDEC_LABEL, EncodeJob, Encoder
 from .jobs import (
     JobQueue, finalize_job_settings, make_job_for_video, plex_folder_of, resolve_local_path,
 )
-from .local_convert import ask_local_file
+from .local_convert import ask_iso_file, ask_local_file
 from .logger import clear_log, log, log_exception, open_log_folder, read_log
 from .plex_client import PlexClient, ScanCancelled, VideoInfo
 from .results_list import ResultsList
@@ -192,6 +192,11 @@ class App(ctk.CTk):
             if job.status == "done":
                 self.encoder.keep_both(job)
                 self._record_history(job)
+        try:
+            from . import iso
+            iso.unmount_all()     # ISO encore montées par l'application (encodage interrompu)
+        except Exception:
+            pass
         self._closing = True
         gc.enable()
         try:
@@ -499,6 +504,9 @@ class App(ctk.CTk):
         ctk.CTkButton(row, text="Arrêter", width=80, fg_color="#333", command=self._stop_scan).pack(side="left", padx=4)
         ctk.CTkButton(row, text="Parcourir local…", width=140, fg_color="#333",
                       command=lambda: ask_local_file(self)).pack(side="left", padx=(16, 4))
+        self.btn_conv_iso = ctk.CTkButton(row, text="Conv ISO", width=100, fg_color="#333",
+                                          command=lambda: ask_iso_file(self))
+        self.btn_conv_iso.pack(side="left", padx=4)
         ctk.CTkButton(row, text="Tout sélectionner", width=140, fg_color="#333",
                       command=self._select_all).pack(side="left", padx=(16, 4))
         ctk.CTkButton(row, text="Tout désélectionner", width=150, fg_color="#333",
@@ -901,6 +909,8 @@ class App(ctk.CTk):
             new = f"{CODEC_CHOICE_LABELS.get(job.codec, job.codec)}{res} {cont} · {aud}{lay}"
             if job.hw_used:
                 new += f" · {HARDWARE_SHORT.get(job.hw_used, job.hw_used)}"
+            if job.iso_path:
+                return f"ISO {'DVD' if job.iso_kind == 'dvd' else 'Blu-ray'} · {src}", new
             return f"Local · {src}/{job.source_container}", new
         old_codec = (getattr(vinfo, "video_codec", "") or "?").lower()
         old_cont = (job.source_container or "").lower()

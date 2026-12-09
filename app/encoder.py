@@ -81,6 +81,13 @@ class EncodeJob:
     hw_decode: bool = True              # décoder aussi sur la carte graphique si possible
     optimize_hevc: bool = False         # source déjà en H.265 : optimisation confirmée (plafond 60 %)
     max_height: int = 0                 # conversion locale H.264 : 1080 / 720 (0 = résolution conservée)
+    # --- « Conv ISO » : film principal d'une image disque (voir app/iso.py) ---
+    iso_path: str = ""                  # l'ISO ; video_path = lecture « concat: » pendant l'encodage
+    iso_kind: str = ""                  # dvd / bluray
+    iso_clips: List[str] = field(default_factory=list)    # morceaux du film, relatifs à la racine
+    iso_palette: List[str] = field(default_factory=list)  # DVD : palette des sous-titres (IFO)
+    expected_duration: float = 0.0      # durée du film lue sur le disque (Blu-ray), 0 = ffprobe
+    dvdsub_copy: bool = False           # repli : sous-titres DVD copiés sans leur palette
     hwdec_used: str = ""                # décodeur matériel réellement utilisé (cuda, d3d11va…)
     low_priority: bool = True
     container: str = "mp4"
@@ -488,6 +495,17 @@ class Encoder:
 
         cmd = [self.ffmpeg_path, "-y", "-hide_banner", "-nostdin", "-loglevel", "warning",
                "-analyzeduration", "50M", "-probesize", "50M"]
+        # DVD : sous-titres (images) décodés avec la palette du disque puis réencodés avec elle,
+        # sinon le MKV n'a pas de palette et les lecteurs les affichent avec de fausses couleurs
+        dvd_pal = ""
+        if (job.iso_kind == "dvd" and job.iso_palette and not job.dvdsub_copy and job.container != "mp4"
+                and job.keep_subtitles and any((s.get("codec_name") or "") == "dvd_subtitle"
+                                               for s in streams if s.get("codec_type") == "subtitle")):
+            dvd_pal = ",".join(job.iso_palette)
+        if job.iso_path:
+            cmd += ["-fflags", "+genpts"]          # VOB / m2ts enchaînés : horodatage régénéré
+            if dvd_pal:
+                cmd += ["-palette:s", dvd_pal]
         hwdec = "" if job.audio_only else hw_decoder_for(job.hardware, v0) if job.hw_decode else ""
         if hwdec:
             # Décodage sur la carte : les images reviennent en mémoire pour les filtres
@@ -548,8 +566,13 @@ class Encoder:
                 cmd += [f"-c:s:{i}", "mov_text"]
             elif sc == "mov_text":
                 cmd += [f"-c:s:{i}", "srt"]
+            elif sc == "dvd_subtitle" and dvd_pal:
+                cmd += [f"-c:s:{i}", "dvdsub"]
             else:
                 cmd += [f"-c:s:{i}", "copy"]
+        if dvd_pal:
+            cmd += ["-palette:s", dvd_pal]
+            plan.append("sous-titres DVD : palette du disque appliquée")
         if kept_subs:
             plan.append(f"{len(kept_subs)} sous-titre(s) conservé(s)")
 
@@ -757,7 +780,10 @@ class Encoder:
         job.message = "Analyse…"
         job.start_time = time.time()
         try:
-            self._encode_inner(job, progress_cb)
+            if job.iso_path:
+                self._encode_iso(job, progress_cb)
+            else:
+                self._encode_inner(job, progress_cb)
         except Exception as e:  # filet de sécurité
             job.status = "error"
             job.message = f"Erreur inattendue : {e}"
@@ -772,21 +798,47 @@ class Encoder:
                 progress_cb(job.progress, job.message)
         return job
 
+    def _encode_iso(self, job: EncodeJob, progress_cb) -> None:
+        """ISO montée le temps de l'encodage et des vérifications, puis démontée."""
+        from . import iso
+        if not os.path.exists(job.iso_path):
+            job.status = "error"
+            job.message = f"Image disque introuvable : {job.iso_path}"
+            return
+        if progress_cb:
+            progress_cb(0.0, "Montage de l'image disque…")
+        try:
+            with iso.mounted(job.iso_path) as root:
+                job.video_path = iso.input_url(root, job.iso_clips)
+                try:
+                    self._encode_inner(job, progress_cb)
+                finally:
+                    job.video_path = job.iso_path   # l'original (à supprimer éventuellement) est l'ISO
+        except iso.IsoError as e:
+            job.status = "error"
+            job.message = str(e)
+            log(job.message, level="ERROR")
+
     def _encode_inner(self, job: EncodeJob, progress_cb) -> None:
         log(f"Encode start: {job.video_path}")
-        if not os.path.exists(job.video_path):
+        src_file = job.iso_path or job.video_path
+        if not os.path.exists(src_file):
             job.status = "error"
             job.message = f"Fichier source introuvable depuis ce PC : {job.video_path} — vérifiez la racine réseau."
             log(job.message, level="ERROR")
             return
-        job.original_size = os.path.getsize(job.video_path)
+        job.original_size = os.path.getsize(src_file)
         if not (Path(self.ffprobe_path).is_file() or shutil.which(self.ffprobe_path)):
             job.status = "error"
             job.message = "ffprobe introuvable (doit être à côté de ffmpeg.exe) — réinstallez l'application."
             log(job.message, level="ERROR")
             return
         info = self.probe(job.video_path)
-        duration = self.probe_duration(info)
+        duration = job.expected_duration or self.probe_duration(info)
+        if job.iso_path and not info:
+            job.status = "error"
+            job.message = "Lecture du disque impossible (disque protégé contre la copie ?)"
+            return
         if info and not any(s.get("codec_type") == "video" for s in info.get("streams") or []):
             job.status = "error"
             job.message = "Aucune piste vidéo détectée par ffprobe (fichier corrompu ?)"
@@ -803,14 +855,17 @@ class Encoder:
             return
         # Essais : GPU (encodage + décodage) → GPU (encodage seul) → processeur
         want_dec = job.hw_decode
-        attempts = [(job.hardware, want_dec)]
+        attempts = [(job.hardware, want_dec, False)]
         if job.hardware != "none" and want_dec:
-            attempts.append((job.hardware, False))
+            attempts.append((job.hardware, False, False))
         if job.hardware != "none" and job.hw_fallback:
-            attempts.append(("none", False))
-        for n, (hw, dec) in enumerate(attempts):
+            attempts.append(("none", False, False))
+        if job.iso_kind == "dvd" and job.iso_palette:
+            attempts.append(("none", False, True))   # dernier recours : sous-titres DVD copiés tels quels
+        for n, (hw, dec, sub_copy) in enumerate(attempts):
             job.hardware = hw
             job.hw_decode = dec
+            job.dvdsub_copy = sub_copy
             cmd = self.build_command(job, info)
             if dec and not job.hwdec_used and n + 1 < len(attempts) and attempts[n + 1][0] == hw:
                 attempts.pop(n + 1)   # pas de décodage matériel possible : inutile de réessayer sans
@@ -830,8 +885,9 @@ class Encoder:
             if ok:
                 break
             if n + 1 < len(attempts):
-                nxt_hw, _nxt_dec = attempts[n + 1]
-                what = ("sans décodage matériel" if nxt_hw == hw else "en CPU")
+                nxt_hw, _nxt_dec, nxt_copy = attempts[n + 1]
+                what = ("avec les sous-titres DVD copiés" if nxt_copy
+                        else "sans décodage matériel" if nxt_hw == hw else "en CPU")
                 log(f"Échec {HARDWARE_SHORT.get(hw, hw)}{' + décodage ' + job.hwdec_used if job.hwdec_used else ''}"
                     f" — nouvel essai {what}", level="WARN")
                 self.discard_output(job, quiet=True)
@@ -987,7 +1043,8 @@ class Encoder:
             return f"{out_a} piste(s) audio au lieu de {src_a}"
         out_d = self.probe_duration(out)
         if src_duration > 0 and out_d > 0:
-            tol = max(2.0, src_duration * 0.01)
+            # disque : durée moins précise (VOB / m2ts enchaînés)
+            tol = max(5.0, src_duration * 0.03) if job.iso_path else max(2.0, src_duration * 0.01)
             if abs(out_d - src_duration) > tol:
                 return f"durée {out_d:.0f}s au lieu de {src_duration:.0f}s"
         if job.audio_only:
