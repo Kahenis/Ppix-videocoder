@@ -6,7 +6,7 @@
 Application **Windows** autonome pour optimiser les codecs vidéo de vos bibliothèques **Plex**.
 Les vieux codecs (AVI, MPEG-2, WMV…) obligent souvent Plex à transcoder en direct, ce qui charge le NAS et coupe le Direct Play. Ppix-Videocoder scanne vos bibliothèques, détecte les fichiers non optimaux, et les réencode en H.265 ou H.264 avec FFmpeg inclus — file d’attente, progression, remplacement optionnel de l’original, le tout en profitant de l’accélération matérielle de votre PC (CG Nvidia, CG AMD, CPU)
 
-> **Version publiable : 1.8.8**  
+> **Version publiable : 1.8.9**  
 > Téléchargement : [Releases](https://github.com/Kahenis/Ppix-videocoder/releases/latest)
 
 ---
@@ -118,7 +118,7 @@ python -m pytest -q tests                 # le test d'interface demande un affic
 
 Déclencher un build / une release :
 
-- **Tag** `v1.8.8` poussé sur `main` → build + release automatiques  
+- **Tag** `v1.8.9` poussé sur `main` → build + release automatiques  
 - Ou **Actions → Build Windows EXE → Run workflow** (case « Publish release »)
 
 ---
