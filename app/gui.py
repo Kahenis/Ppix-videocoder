@@ -1093,6 +1093,10 @@ class App(ctk.CTk):
                               self.cpu_name, self.gpu_list)
         if job.hwdec_used:
             who += f" + décodage {HWDEC_LABEL.get(job.hwdec_used, job.hwdec_used)}"
+        if job.split_used:
+            who += " · 2 encodeurs NVENC"
+        if job.gpu_frames_used:
+            who += " · image sur la carte"
         if len(self._pids) > 1 or getattr(job, "slot", 0):
             who = f"Poste {getattr(job, 'slot', 0) + 1} · " + who
         return f"{who} · {format_load(self.monitor.latest)}"
