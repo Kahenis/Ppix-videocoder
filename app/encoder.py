@@ -89,6 +89,10 @@ class EncodeJob:
     expected_duration: float = 0.0      # durée du film lue sur le disque (IFO / MPLS), 0 = inconnue
     expected_max_duration: float = 0.0  # DVD : durée maximale (tous les titres du jeu enchaînés)
     dvdsub_copy: bool = False           # repli : sous-titres DVD copiés sans leur palette
+    # --- mode rapide NVIDIA (conversions locales / ISO) : essai en cours, puis ce qui a servi ---
+    nvenc_turbo: bool = False           # essai autorisé à garder l'image sur la carte + 2 encodeurs
+    gpu_frames_used: bool = False       # image gardée sur la carte (NVDEC → filtres CUDA → NVENC)
+    split_used: bool = False            # H.265 4K : 2 encodeurs NVENC sur le même fichier
     hwdec_used: str = ""                # décodeur matériel réellement utilisé (cuda, d3d11va…)
     low_priority: bool = True
     container: str = "mp4"
@@ -280,6 +284,39 @@ def hw_decoder_for(hw: str, v0: Dict[str, Any]) -> str:
     if hw == "nvenc":
         return "cuda"
     return "d3d11va" if _WIN else ""
+
+
+def _ten_bit(v0: Dict[str, Any]) -> bool:
+    pix = (v0.get("pix_fmt") or "").lower()
+    return any(t in pix for t in ("10le", "10be", "12le", "12be", "p010"))
+
+
+def gpu_frames_possible(job: "EncodeJob", v0: Dict[str, Any], hwdec: str) -> bool:
+    """Image gardée sur la carte NVIDIA de bout en bout, sans perte de qualité ?
+
+    Oui si tout le traitement existe sur la carte (désentrelacement, redimensionnement) avec le
+    même résultat. Non pour le HDR → SDR (processeur) et le 10 → 8 bits : fait sur la carte, il
+    n'adoucit pas les dégradés comme le processeur (bandes visibles dans les ciels).
+    """
+    if not (job.nvenc_turbo and job.local and job.hardware == "nvenc" and hwdec == "cuda"):
+        return False
+    pix = (v0.get("pix_fmt") or "").lower()
+    if pix not in ("yuv420p", "yuvj420p", "yuv420p10le", "p010le", "nv12"):
+        return False                      # 4:2:2 / 4:4:4 / 12 bits : chemin habituel
+    is_hevc = job.codec == "hevc"
+    if not is_hevc and (_ten_bit(v0) or is_hdr_stream(v0)):
+        return False                      # H.264 : 10 → 8 bits (et HDR → SDR) sur le processeur
+    return True
+
+
+def split_encode_wanted(job: "EncodeJob", v0: Dict[str, Any]) -> bool:
+    """H.265 en 4K (ou proche) : les 2 encodeurs NVENC de la carte sur le même fichier.
+
+    Option propre à l'encodeur H.265 de NVIDIA (pas de découpage en H.264) ; utile à partir
+    de 2560 px de large ou 1440 px de haut.
+    """
+    w, h = int(v0.get("width") or 0), int(v0.get("height") or 0)
+    return job.nvenc_turbo and job.local and job.codec == "hevc" and (w >= 2560 or h >= 1440)
 
 
 def is_hdr_stream(v: Dict[str, Any]) -> bool:
@@ -508,7 +545,13 @@ class Encoder:
             if dvd_pal:
                 cmd += ["-palette:s", dvd_pal]
         hwdec = "" if job.audio_only else hw_decoder_for(job.hardware, v0) if job.hw_decode else ""
-        if hwdec:
+        job.gpu_frames_used = bool(hwdec) and gpu_frames_possible(job, v0, hwdec)
+        job.split_used = False
+        if job.gpu_frames_used:
+            # Image gardée sur la carte : décodage, filtres CUDA et encodage sans passer par la mémoire
+            cmd += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-extra_hw_frames", "8"]
+            plan.append("image gardée sur la carte graphique (NVDEC → NVENC, sans aller-retour en mémoire)")
+        elif hwdec:
             # Décodage sur la carte : les images reviennent en mémoire pour les filtres
             # éventuels (désentrelacement, mise à l'échelle) puis repartent vers l'encodeur.
             cmd += ["-hwaccel", hwdec]
@@ -595,17 +638,19 @@ class Encoder:
         ten_bit = any(t in pix_src for t in ("10le", "10be", "12le", "12be", "p010"))
         hdr = is_hdr_stream(v0)
         tonemap = hdr and not is_hevc and job.local   # local H.264 : HDR → SDR
+        gpu = job.gpu_frames_used and hw == "nvenc"   # filtres CUDA, mêmes algorithmes
         vfilters: List[str] = []
         if job.deinterlace and (v0.get("field_order") or "") in INTERLACED_ORDERS:
-            vfilters.append("bwdif=mode=send_frame:deint=interlaced")
-            plan.append("vidéo entrelacée → désentrelacement")
+            vfilters.append(("bwdif_cuda" if gpu else "bwdif") + "=mode=send_frame:deint=interlaced")
+            plan.append("vidéo entrelacée → désentrelacement" + (" (carte graphique)" if gpu else ""))
         w, h = int(v0.get("width") or 0), int(v0.get("height") or 0)
         size = scaled_size(v0, job.max_height) if (job.local and not is_hevc) else None
         if size:
-            vfilters.append(f"scale={size[0]}:{size[1]}:flags=lanczos,setsar=1")
+            vfilters.append(f"scale_cuda={size[0]}:{size[1]}:interp_algo=lanczos,setsar=1" if gpu
+                            else f"scale={size[0]}:{size[1]}:flags=lanczos,setsar=1")
             plan.append(f"résolution réduite {w}x{h} → {size[0]}x{size[1]} ({job.max_height}p)")
         elif (w % 2) or (h % 2):
-            vfilters.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+            vfilters.append(("scale_cuda" if gpu else "scale") + "=trunc(iw/2)*2:trunc(ih/2)*2")
             plan.append(f"dimensions impaires {w}x{h} → arrondies")
         if tonemap:
             vfilters.append(tonemap_filter(v0))
@@ -633,7 +678,8 @@ class Encoder:
             pix_out = "yuv420p10le" if keep_10bit else "yuv420p"
         else:
             pix_out = "p010le" if keep_10bit else "nv12"
-        cmd += ["-pix_fmt", pix_out]
+        if not gpu:   # image sur la carte : NVENC reçoit directement nv12 / p010 (pas de conversion)
+            cmd += ["-pix_fmt", pix_out]
 
         q = int(job.crf)
         vbv = ["-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k"] if cap else []
@@ -653,6 +699,12 @@ class Encoder:
             cq = q + NVENC_CQ_OFFSET["hevc" if is_hevc else "h264"]
             cmd += ["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", str(cq),
                     "-b:v", "0", "-spatial-aq", "1"] + vbv
+            if split_encode_wanted(job, v0):
+                # 2 encodeurs NVENC (RTX 4080 / 4090…) : l'image est coupée en 2 bandes encodées
+                # en même temps ; même préréglage, même qualité visée
+                cmd += ["-split_encode_mode", "2"]
+                job.split_used = True
+                plan.append("2 encodeurs NVENC sur le même fichier (image coupée en 2 bandes)")
             if keep_10bit:
                 cmd += ["-profile:v", "main10"]
         elif hw == "qsv":
@@ -856,18 +908,26 @@ class Encoder:
             return
         # Essais : GPU (encodage + décodage) → GPU (encodage seul) → processeur
         want_dec = job.hw_decode
-        attempts = [(job.hardware, want_dec, False)]
+        # mode rapide NVIDIA (local / ISO) d'abord, puis le chemin habituel s'il est refusé
+        turbo = job.local and job.hardware == "nvenc"
+        attempts = [(job.hardware, want_dec, False, turbo)]
+        if turbo:
+            attempts.append((job.hardware, want_dec, False, False))
         if job.hardware != "none" and want_dec:
-            attempts.append((job.hardware, False, False))
+            attempts.append((job.hardware, False, False, False))
         if job.hardware != "none" and job.hw_fallback:
-            attempts.append(("none", False, False))
+            attempts.append(("none", False, False, False))
         if job.iso_kind == "dvd" and job.iso_palette:
-            attempts.append(("none", False, True))   # dernier recours : sous-titres DVD copiés tels quels
-        for n, (hw, dec, sub_copy) in enumerate(attempts):
+            attempts.append(("none", False, True, False))   # dernier recours : sous-titres DVD copiés
+        for n, (hw, dec, sub_copy, fast) in enumerate(attempts):
             job.hardware = hw
             job.hw_decode = dec
             job.dvdsub_copy = sub_copy
+            job.nvenc_turbo = fast
             cmd = self.build_command(job, info)
+            if fast and not (job.gpu_frames_used or job.split_used) and n + 1 < len(attempts) \
+                    and attempts[n + 1][:3] == (hw, dec, sub_copy):
+                attempts.pop(n + 1)   # mode rapide sans effet ici : rien à réessayer sans lui
             if dec and not job.hwdec_used and n + 1 < len(attempts) and attempts[n + 1][0] == hw:
                 attempts.pop(n + 1)   # pas de décodage matériel possible : inutile de réessayer sans
             log(f"  plan: {' | '.join(job.plan)}")
@@ -880,14 +940,22 @@ class Encoder:
             prepare_work_dir(job.output_path)   # à chaque essai : un échec précédent l'a nettoyé
             if n == 0 and not self._check_space(job):
                 return
+            t0 = time.time()
             ok = self._run_ffmpeg(job, cmd, duration, progress_cb)
             if job.status == "cancelled":
                 return
             if ok:
+                elapsed = time.time() - t0
+                if duration > 0 and elapsed > 0:
+                    extra = [x for x, on in (("image gardée sur la carte", job.gpu_frames_used),
+                                             ("2 encodeurs NVENC", job.split_used)) if on]
+                    log(f"  vitesse moyenne ×{duration / elapsed:.1f} ({HARDWARE_SHORT.get(hw, hw)}"
+                        + (" · " + " · ".join(extra) if extra else "") + f", {elapsed:.0f} s)")
                 break
             if n + 1 < len(attempts):
-                nxt_hw, _nxt_dec, nxt_copy = attempts[n + 1]
+                nxt_hw, _nxt_dec, nxt_copy, _nxt_fast = attempts[n + 1]
                 what = ("avec les sous-titres DVD copiés" if nxt_copy
+                        else "sans le mode rapide NVIDIA" if fast and nxt_hw == hw and _nxt_dec == dec
                         else "sans décodage matériel" if nxt_hw == hw else "en CPU")
                 log(f"Échec {HARDWARE_SHORT.get(hw, hw)}{' + décodage ' + job.hwdec_used if job.hwdec_used else ''}"
                     f" — nouvel essai {what}", level="WARN")
